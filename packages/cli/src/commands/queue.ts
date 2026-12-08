@@ -89,7 +89,7 @@ export interface GatewayDeliveryResult extends DeliveryResultBase {
   receiptSource: "gateway";
   /** not-alerted: an ask created without --alert to a person whose Slack subscription is urgent-only, so it's on Steering and the TUI and never sent to Slack.
    *  not-requested: a blocked same-ID retry returned an existing row and started no new delivery. */
-  outcome: "posted" | "transport-failed" | "never-posted" | "still-pending" | "indeterminate" | "not-alerted" | "not-requested";
+  outcome: "posted" | "accepted" | "transport-failed" | "never-posted" | "still-pending" | "indeterminate" | "not-alerted" | "not-requested";
   /** null means no receipt can presently settle connector acceptance. */
   connectorAccepted: boolean | null;
   /** #96: present for a --reply-to update once posted; false = it posted top-level instead. */
@@ -180,16 +180,18 @@ function terminalDestinationKind(destination: string | null, gatewaySide: boolea
   return gatewaySide || (destination !== null && isHumanSeatSessionRef(destination)) ? "human" : "agent";
 }
 
-/** The gateway (Slack connector) receipt on the row, in one place for both result shapes. */
+/** The gateway (Slack connector or relay bridge) receipt on the row, in one place for both result shapes.
+ *  `posted`: Slack confirmed the post. `accepted`: a relay bridge took custody (for a bridge that acks after its own delivery
+ *  step, that means delivered); neither says the person saw it. Both are final success. */
 interface GatewayReceipt {
-  outcome: "posted" | "transport-failed" | "never-posted" | "still-pending";
+  outcome: "posted" | "accepted" | "transport-failed" | "never-posted" | "still-pending";
   connectorAccepted: boolean | null;
   detail?: string;
 }
 
 function gatewayReceiptOf(row: QueueRow): GatewayReceipt {
   const outcome = stringField(row, "deliveryOutcome");
-  if (outcome === "posted") return { outcome, connectorAccepted: true };
+  if (outcome === "posted" || outcome === "accepted") return { outcome, connectorAccepted: true };
   if (outcome === "transport-failed" || outcome === "never-posted") {
     const detail = stringField(row, "deliveryFailureDetail");
     return { outcome, connectorAccepted: false, ...(detail ? { detail } : {}) };
@@ -257,15 +259,17 @@ function terminalDeliveryResult(
   const slackText = gateway === null ? ""
     : gatewayHistoryOnly
       ? gateway.outcome === "posted" ? " Row history: Slack receipt was posted."
+        : gateway.outcome === "accepted" ? " Row history: a relay bridge accepted it."
         : gateway.outcome === "still-pending" ? " Row history: no Slack receipt recorded."
           : ` Row history: Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`
       : gateway.outcome === "posted" ? " Slack receipt: posted."
-        : gateway.outcome === "still-pending" ? (waitedMs === null ? " No Slack receipt yet." : ` No Slack receipt within ${waitedMs}ms.`)
+        : gateway.outcome === "accepted" ? " Relay receipt: accepted by the bridge."
+        : gateway.outcome === "still-pending" ? (waitedMs === null ? " No Slack receipt yet." : ` No Slack receipt within ${waitedMs}ms. Nothing is wrong yet if the connector is a relay bridge: a relay bridge acks after its own delivery.`)
           : ` Slack delivery ${gateway.outcome}${gateway.detail ? `: ${gateway.detail}` : ""}.`;
   const gatewayFailed = gateway !== null && gateway.connectorAccepted === false;
   const notFailed = !claim.observed && !gatewayFailed && isKnownUnconfirmed(wakeResult, currentOutcome) ? " This is not a failed handoff." : "";
   const destinationKind = terminalDestinationKind(destination, gatewaySide);
-  const settled = !parked && claim.observed && (currentGateway === null || currentGateway.outcome === "posted");
+  const settled = !parked && claim.observed && (currentGateway === null || currentGateway.outcome === "posted" || currentGateway.outcome === "accepted");
   return {
     receiptSource: "terminal",
     destinationKind,
@@ -349,7 +353,9 @@ export async function waitForDeliveryOutcome(
         const prior = gatewayReceiptOf(row);
         const historyText = prior.outcome === "posted"
           ? "Row history: Slack receipt was posted."
-          : prior.outcome === "still-pending"
+          : prior.outcome === "accepted"
+            ? "Row history: a relay bridge accepted it."
+            : prior.outcome === "still-pending"
             ? "Row history: no Slack receipt recorded."
             : `Row history: Slack delivery ${prior.outcome}${prior.detail ? `: ${prior.detail}` : ""}.`;
         return {
@@ -378,6 +384,16 @@ export async function waitForDeliveryOutcome(
           nextAction: recovered ? `rig queue show ${qitemId} --json` : null,
         };
       }
+      if (outcome === "accepted") {
+        // A relay bridge took custody (a pull bridge acks after its own delivery step): final success, as Slack's posted is.
+        return {
+          ...gateway,
+          outcome,
+          connectorAccepted: true,
+          ...recoveredDetail("a relay bridge took custody of it; that does not show the person saw it"),
+          nextAction: recovered ? `rig queue show ${qitemId} --json` : null,
+        };
+      }
       if (outcome === "transport-failed" || outcome === "never-posted") {
         const { detail } = gatewayReceiptOf(row);
         return { ...gateway, outcome, connectorAccepted: false, ...recoveredDetail(detail), nextAction: `rig queue show ${qitemId} --json` };
@@ -387,7 +403,7 @@ export async function waitForDeliveryOutcome(
           ...gateway,
           outcome: "still-pending",
           connectorAccepted: null,
-          ...recoveredDetail(`no terminal connector receipt within ${timeoutMs}ms; the durable qitem remains intact`),
+          ...recoveredDetail(`no terminal connector receipt within ${timeoutMs}ms; the durable qitem remains intact; a relay bridge acks after its own delivery, so a pull bridge shows accepted only once it has acked`),
           nextAction: `rig queue show ${qitemId} --json`,
         };
       }
@@ -1812,7 +1828,7 @@ export function queueCommand(depsOverride?: QueueDeps): Command {
     .option("--host <id>", QUEUE_HOST_OPTION_HELP)
     .option("--return-route <route>", "For work a person answers from their own conversation: auto (OpenRig issues this conversation an address and prints it; use it from then on), self (this session's own address, for a session that joined), or an address you were given. The work carries it through handoffs, and a seat's prompt that isn't a choice dialog, and stuck steps, are sent to that address as tasks, ahead of the person's Slack connection, for this work only. Choice prompts and a route on another host keep their usual path; the conversation sees a task on its next turn. Without it, work a seat gives out takes the route of the routed work it holds (with work for several conversations, the route of its in-progress work when that's one conversation's; otherwise none), so the person still gets its questions. Naming your own address sends them to you instead. Don't do that to get a result back: ask the receiver to hand it back to you (rig queue handoff <its id> --to <you>)")
     .option("--no-nudge", "Suppress the default destination nudge (cold-queue)")
-    .option("--verify", "Boundedly wait after persistence for the existing receipts: the gateway receipt for a person, or the wake result and any claim already present for a seat, plus the gateway receipt when the gateway may also post to that seat (a registered person with a pane; eligible to post, not guaranteed). Never retries the create or the wake, and never claims the message was read")
+    .option("--verify", "Boundedly wait after persistence for the existing receipts: the gateway receipt for a person (Slack posted it, or a relay bridge accepted it), or the wake result and any claim already present for a seat, plus the gateway receipt when the gateway may also post to that seat (a registered person with a pane; eligible to post, not guaranteed). Never retries the create or the wake, and never claims the message was read")
     .option("--full", "Print the whole response row(s) as today, even when output.compact is on (the receipt's waiting keeps only blocker and nextBackstop)")
     .option("--json", "JSON output for agents")
     .addHelpText("after", `\nFor a reminder that wakes the owner to reassess, use\n  ${QUEUE_BLOCK_REMINDER_COMMAND}`)
